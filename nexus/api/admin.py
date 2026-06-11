@@ -1,0 +1,213 @@
+"""Admin API — the management plane.
+
+Everything the Sprint 3 React dashboard will consume:
+  POST /admin/keys            issue a virtual key for an employee
+  GET  /admin/usage/summary   spend rollups by department / team / model / user
+  GET  /admin/usage/events    raw event log (audit-trail export)
+  POST /admin/policies        create allow/warn/block rules
+  POST /admin/budgets         set monthly spend ceilings
+  GET  /admin/spend/live      real-time Redis counters
+
+Auth: single admin bearer key for the MVP. Replace with SSO + RBAC in Phase 2.
+"""
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from nexus.config import get_settings
+from nexus.db.database import get_session
+from nexus.db.models import Budget, NexusKey, Policy, UsageEvent
+from nexus.identity.resolver import generate_key
+from nexus.spend.counters import get_spend
+
+settings = get_settings()
+router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+def require_admin(authorization: str = Header(default="")) -> None:
+    if authorization != f"Bearer {settings.admin_api_key}":
+        raise HTTPException(status_code=401, detail="admin key required")
+
+
+# ── Keys ─────────────────────────────────────────────────────────────────
+
+class KeyCreate(BaseModel):
+    user_id: str
+    user_email: str
+    team: str
+    department: str
+    cost_center: str = ""
+    project: str = ""
+
+
+@router.post("/keys", dependencies=[Depends(require_admin)])
+async def create_key(body: KeyCreate, session: AsyncSession = Depends(get_session)):
+    raw, key_hash, prefix = generate_key()
+    key = NexusKey(key_hash=key_hash, key_prefix=prefix, **body.model_dump())
+    session.add(key)
+    await session.commit()
+    return {
+        "id": key.id,
+        "key": raw,  # shown exactly once — only the hash is stored
+        "note": "Store this key now. It cannot be retrieved again.",
+    }
+
+
+@router.delete("/keys/{key_id}", dependencies=[Depends(require_admin)])
+async def revoke_key(key_id: str, session: AsyncSession = Depends(get_session)):
+    key = await session.get(NexusKey, key_id)
+    if key is None:
+        raise HTTPException(status_code=404, detail="key not found")
+    key.active = False
+    await session.commit()
+    return {"revoked": key_id}
+
+
+# ── Usage analytics ──────────────────────────────────────────────────────
+
+GROUPABLE = {
+    "department": UsageEvent.department,
+    "team": UsageEvent.team,
+    "user": UsageEvent.user_id,
+    "model": UsageEvent.model,
+    "provider": UsageEvent.provider,
+    "classification": UsageEvent.data_classification,
+}
+
+
+@router.get("/usage/summary", dependencies=[Depends(require_admin)])
+async def usage_summary(
+    group_by: str = Query("department", enum=sorted(GROUPABLE)),
+    start: datetime | None = None,
+    end: datetime | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    column = GROUPABLE[group_by]
+    stmt = select(
+        column.label("group"),
+        func.count(UsageEvent.id).label("calls"),
+        func.coalesce(func.sum(UsageEvent.input_tokens), 0).label("input_tokens"),
+        func.coalesce(func.sum(UsageEvent.output_tokens), 0).label("output_tokens"),
+        func.coalesce(func.sum(UsageEvent.cost_usd), 0.0).label("cost_usd"),
+        func.coalesce(func.avg(UsageEvent.latency_ms), 0).label("avg_latency_ms"),
+    )
+    if start:
+        stmt = stmt.where(UsageEvent.ts >= start)
+    if end:
+        stmt = stmt.where(UsageEvent.ts <= end)
+    stmt = stmt.group_by(column).order_by(desc("cost_usd"))
+    rows = (await session.execute(stmt)).all()
+    return {
+        "group_by": group_by,
+        "rows": [
+            {
+                "group": r.group,
+                "calls": r.calls,
+                "input_tokens": int(r.input_tokens),
+                "output_tokens": int(r.output_tokens),
+                "cost_usd": round(float(r.cost_usd), 4),
+                "avg_latency_ms": int(r.avg_latency_ms),
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.get("/usage/events", dependencies=[Depends(require_admin)])
+async def usage_events(
+    limit: int = Query(100, le=1000),
+    offset: int = 0,
+    department: str | None = None,
+    user_id: str | None = None,
+    policy_action: str | None = None,
+    session: AsyncSession = Depends(get_session),
+):
+    """Raw event log — the seed of the NEXUS Comply audit trail."""
+    stmt = select(UsageEvent).order_by(desc(UsageEvent.ts))
+    if department:
+        stmt = stmt.where(UsageEvent.department == department)
+    if user_id:
+        stmt = stmt.where(UsageEvent.user_id == user_id)
+    if policy_action:
+        stmt = stmt.where(UsageEvent.policy_action == policy_action)
+    events = (await session.execute(stmt.limit(limit).offset(offset))).scalars().all()
+    return {
+        "events": [
+            {
+                "id": e.id, "ts": e.ts.isoformat(), "user_id": e.user_id,
+                "team": e.team, "department": e.department,
+                "provider": e.provider, "model": e.model, "endpoint": e.endpoint,
+                "input_tokens": e.input_tokens, "output_tokens": e.output_tokens,
+                "cost_usd": e.cost_usd, "latency_ms": e.latency_ms,
+                "status_code": e.status_code,
+                "data_classification": e.data_classification,
+                "policy_action": e.policy_action, "tags": e.tags,
+            }
+            for e in events
+        ]
+    }
+
+
+# ── Policies ─────────────────────────────────────────────────────────────
+
+class PolicyCreate(BaseModel):
+    name: str
+    description: str = ""
+    match: dict = Field(
+        ..., examples=[{"data_classification": "pii", "provider": "openai"}]
+    )
+    action: str = Field(..., pattern="^(allow|warn|block)$")
+    priority: int = 100
+
+
+@router.post("/policies", dependencies=[Depends(require_admin)])
+async def create_policy(body: PolicyCreate, session: AsyncSession = Depends(get_session)):
+    policy = Policy(**body.model_dump())
+    session.add(policy)
+    await session.commit()
+    return {"id": policy.id, "name": policy.name}
+
+
+@router.get("/policies", dependencies=[Depends(require_admin)])
+async def list_policies(session: AsyncSession = Depends(get_session)):
+    policies = (await session.execute(
+        select(Policy).where(Policy.active.is_(True)).order_by(Policy.priority)
+    )).scalars().all()
+    return {"policies": [
+        {"id": p.id, "name": p.name, "match": p.match,
+         "action": p.action, "priority": p.priority}
+        for p in policies
+    ]}
+
+
+# ── Budgets ──────────────────────────────────────────────────────────────
+
+class BudgetCreate(BaseModel):
+    scope_type: str = Field(..., pattern="^(user|team|department)$")
+    scope_value: str
+    monthly_limit_usd: float = Field(..., gt=0)
+    hard_block: bool = False
+
+
+@router.post("/budgets", dependencies=[Depends(require_admin)])
+async def create_budget(body: BudgetCreate, session: AsyncSession = Depends(get_session)):
+    budget = Budget(**body.model_dump())
+    session.add(budget)
+    await session.commit()
+    return {"id": budget.id}
+
+
+@router.get("/spend/live", dependencies=[Depends(require_admin)])
+async def live_spend(
+    scope_type: str = Query(..., pattern="^(user|team|department)$"),
+    scope_value: str = Query(...),
+):
+    """Real-time month-to-date spend straight from Redis — zero query lag."""
+    return {
+        "scope_type": scope_type,
+        "scope_value": scope_value,
+        "month_to_date_usd": round(await get_spend(scope_type, scope_value), 4),
+    }
