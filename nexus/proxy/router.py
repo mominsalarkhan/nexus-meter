@@ -10,6 +10,13 @@ Request lifecycle for every AI call:
   6. Meter the response   (tokens, cost, latency from provider usage block)
   7. Persist + count      (Postgres event log, Redis spend counters)
 
+Streaming: when the client requests "stream": true, chunks are relayed to
+the caller the moment they arrive from the provider (true pass-through —
+no buffering, no added time-to-first-token). Usage data is collected from
+the SSE events as they fly past, and the usage event is logged after the
+stream completes. For OpenAI, NEXUS injects stream_options.include_usage
+so the final chunk always carries token counts.
+
 Drop-in usage — point any SDK at NEXUS instead of the provider:
 
   OpenAI:     base_url = "https://nexus.yourco.com/proxy/openai/v1"
@@ -17,10 +24,12 @@ Drop-in usage — point any SDK at NEXUS instead of the provider:
 
 and use the employee's NEXUS key as the API key. Nothing else changes.
 """
+import asyncio
 import json
 import logging
 import os
 import time
+from collections.abc import AsyncIterator
 
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
@@ -60,8 +69,9 @@ def _extract_bearer(request: Request, provider_name: str) -> str | None:
 
 
 async def _log_event(event_kwargs: dict, scopes: list[tuple[str, str]], cost: float) -> None:
-    """Persist the usage event and bump spend counters. Runs as a background
-    task so metering never adds latency to the caller's hot path."""
+    """Persist the usage event and bump spend counters — always off the
+    caller's hot path (BackgroundTasks for buffered responses, a detached
+    asyncio task for streams)."""
     try:
         async with SessionLocal() as session:
             session.add(UsageEvent(**event_kwargs))
@@ -79,30 +89,53 @@ def _scopes(identity: Identity) -> list[tuple[str, str]]:
     ]
 
 
-async def _parse_sse_usage(provider: str, raw_body: bytes) -> tuple[str, int, int]:
-    """Best-effort usage extraction from a buffered SSE stream.
-    OpenAI emits usage on the final chunk when stream_options.include_usage
-    is set; Anthropic emits it on message_start / message_delta events."""
-    model, input_tokens, output_tokens = "unknown", 0, 0
-    for line in raw_body.split(b"\n"):
+class _SSEUsageCollector:
+    """Incrementally parses SSE lines as chunks stream past and remembers
+    any model / token-usage fields it sees. Handles events that straddle
+    chunk boundaries by keeping the trailing partial line in a buffer."""
+
+    def __init__(self, provider: str):
+        self.provider = provider
+        self.model = "unknown"
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self._buffer = b""
+
+    def feed(self, chunk: bytes) -> None:
+        self._buffer += chunk
+        while b"\n" in self._buffer:
+            line, self._buffer = self._buffer.split(b"\n", 1)
+            self._consume_line(line.strip())
+
+    def finish(self) -> None:
+        if self._buffer:
+            self._consume_line(self._buffer.strip())
+            self._buffer = b""
+
+    def _consume_line(self, line: bytes) -> None:
         if not line.startswith(b"data:"):
-            continue
+            return
         payload = line[5:].strip()
         if not payload or payload == b"[DONE]":
-            continue
+            return
         try:
-            chunk = json.loads(payload)
+            event = json.loads(payload)
         except json.JSONDecodeError:
-            continue
-        model = chunk.get("model") or chunk.get("message", {}).get("model") or model
-        usage = chunk.get("usage") or chunk.get("message", {}).get("usage") or {}
-        if provider == "openai" and usage:
-            input_tokens = usage.get("prompt_tokens", input_tokens)
-            output_tokens = usage.get("completion_tokens", output_tokens)
-        elif provider == "anthropic" and usage:
-            input_tokens = usage.get("input_tokens", input_tokens) or input_tokens
-            output_tokens = usage.get("output_tokens", output_tokens) or output_tokens
-    return model, input_tokens, output_tokens
+            return
+        self.model = (
+            event.get("model")
+            or event.get("message", {}).get("model")
+            or self.model
+        )
+        usage = event.get("usage") or event.get("message", {}).get("usage") or {}
+        if not usage:
+            return
+        if self.provider == "openai":
+            self.input_tokens = usage.get("prompt_tokens") or self.input_tokens
+            self.output_tokens = usage.get("completion_tokens") or self.output_tokens
+        else:  # anthropic
+            self.input_tokens = usage.get("input_tokens") or self.input_tokens
+            self.output_tokens = usage.get("output_tokens") or self.output_tokens
 
 
 @router.api_route(
@@ -134,7 +167,7 @@ async def proxy(
 
     # ── 2. Rate limit (Redis hot path) ───────────────────────────────────
     try:
-        if not await check_rate_limit(identity.key_id):
+        if not await check_rate_limit(identity.key_id, identity.rate_limit_per_minute):
             return JSONResponse({"error": "rate limit exceeded"}, status_code=429)
     except Exception:
         logger.exception("redis unavailable during rate-limit check")
@@ -150,6 +183,16 @@ async def proxy(
         except json.JSONDecodeError:
             body_json = {}
     classification = classify_request(provider_name, body_json)
+    wants_stream = bool(body_json.get("stream"))
+
+    # OpenAI only reports usage on streams if the client opts in — opt in
+    # for them so every streamed call is still metered.
+    if wants_stream and provider_name == "openai":
+        stream_options = body_json.get("stream_options") or {}
+        if not stream_options.get("include_usage"):
+            stream_options["include_usage"] = True
+            body_json["stream_options"] = stream_options
+            body_bytes = json.dumps(body_json).encode()
 
     context = {
         "provider": provider_name,
@@ -215,32 +258,90 @@ async def proxy(
     if provider.auth_header != "authorization":
         upstream_headers.pop("authorization", None)  # don't leak the NEXUS key
 
+    upstream_request = _client.build_request(
+        request.method,
+        f"{provider.base_url}/{path}",
+        params=dict(request.query_params),
+        content=body_bytes,
+        headers=upstream_headers,
+    )
+
     started = time.monotonic()
     try:
-        upstream = await _client.request(
-            request.method,
-            f"{provider.base_url}/{path}",
-            params=dict(request.query_params),
-            content=body_bytes,
-            headers=upstream_headers,
-        )
+        upstream = await _client.send(upstream_request, stream=True)
     except httpx.RequestError as exc:
         return JSONResponse({"error": f"upstream unreachable: {exc}"}, status_code=502)
+    ttfb_ms = int((time.monotonic() - started) * 1000)  # time to response headers
+
+    nexus_headers = {"x-nexus-classification": classification}
+    if warn_header:
+        nexus_headers["x-nexus-warning"] = warn_header
+    if budget_warning:
+        nexus_headers["x-nexus-budget-warning"] = budget_warning
+    response_headers = {
+        k: v for k, v in upstream.headers.items() if k.lower() not in HOP_BY_HOP
+    }
+    response_headers.update(nexus_headers)
+
+    is_stream = upstream.headers.get("content-type", "").startswith("text/event-stream")
+
+    # ── 7a. Streaming: relay chunks live, meter as they pass ─────────────
+    if is_stream:
+        collector = _SSEUsageCollector(provider_name)
+        event_base = _event_base(identity, context)
+        scopes = _scopes(identity)
+        status_code = upstream.status_code
+
+        async def relay() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in upstream.aiter_bytes():
+                    collector.feed(chunk)
+                    yield chunk
+            finally:
+                await upstream.aclose()
+                collector.finish()
+                cost = compute_cost(
+                    collector.model, collector.input_tokens, collector.output_tokens
+                )
+                # Detached task: never block the final chunk on DB writes.
+                asyncio.ensure_future(_log_event({
+                    **event_base,
+                    "model": collector.model if collector.model != "unknown"
+                             else event_base["model"],
+                    "input_tokens": collector.input_tokens,
+                    "output_tokens": collector.output_tokens,
+                    "cost_usd": cost,
+                    "latency_ms": int((time.monotonic() - started) * 1000),
+                    "status_code": status_code,
+                    "policy_action": decision.action,
+                    "policy_id": decision.policy_id,
+                    "tags": {"stream": True, "ttfb_ms": ttfb_ms,
+                             **({"budget_warning": budget_warning}
+                                if budget_warning else {})},
+                }, scopes, cost))
+
+        # Note: cost can't go in headers here — headers are sent before the
+        # stream ends. Streamed costs live in the audit log / admin API.
+        return StreamingResponse(
+            relay(),
+            status_code=status_code,
+            headers=response_headers,
+            media_type="text/event-stream",
+        )
+
+    # ── 7b. Buffered: read fully, meter, respond ─────────────────────────
+    try:
+        raw = await upstream.aread()
+    finally:
+        await upstream.aclose()
     latency_ms = int((time.monotonic() - started) * 1000)
 
-    # ── 7. Meter + log ───────────────────────────────────────────────────
-    is_stream = upstream.headers.get("content-type", "").startswith("text/event-stream")
-    if is_stream:
-        model, input_tokens, output_tokens = await _parse_sse_usage(
-            provider_name, upstream.content
+    try:
+        model, input_tokens, output_tokens = extract_usage(
+            provider_name, json.loads(raw)
         )
-    else:
-        try:
-            model, input_tokens, output_tokens = extract_usage(
-                provider_name, upstream.json()
-            )
-        except (json.JSONDecodeError, ValueError):
-            model, input_tokens, output_tokens = context["model"] or "unknown", 0, 0
+    except (json.JSONDecodeError, ValueError):
+        model, input_tokens, output_tokens = context["model"] or "unknown", 0, 0
 
     cost = compute_cost(model, input_tokens, output_tokens)
     background.add_task(_log_event, {
@@ -256,25 +357,9 @@ async def proxy(
         "tags": {"budget_warning": budget_warning} if budget_warning else {},
     }, _scopes(identity), cost)
 
-    response_headers = {
-        k: v for k, v in upstream.headers.items() if k.lower() not in HOP_BY_HOP
-    }
     response_headers["x-nexus-cost-usd"] = f"{cost:.6f}"
-    response_headers["x-nexus-classification"] = classification
-    if warn_header:
-        response_headers["x-nexus-warning"] = warn_header
-    if budget_warning:
-        response_headers["x-nexus-budget-warning"] = budget_warning
-
-    if is_stream:
-        return StreamingResponse(
-            iter([upstream.content]),
-            status_code=upstream.status_code,
-            headers=response_headers,
-            media_type="text/event-stream",
-        )
     return Response(
-        content=upstream.content,
+        content=raw,
         status_code=upstream.status_code,
         headers=response_headers,
     )

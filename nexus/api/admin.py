@@ -41,6 +41,7 @@ class KeyCreate(BaseModel):
     department: str
     cost_center: str = ""
     project: str = ""
+    rate_limit_per_minute: int = 300
 
 
 @router.post("/keys", dependencies=[Depends(require_admin)])

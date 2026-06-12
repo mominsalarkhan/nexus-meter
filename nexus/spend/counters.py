@@ -36,7 +36,7 @@ def _month() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m")
 
 
-async def check_rate_limit(key_id: str) -> bool:
+async def check_rate_limit(key_id: str, limit: int = RATE_LIMIT_PER_MINUTE) -> bool:
     """Fixed-window per-minute limiter. True = allowed."""
     r = get_redis()
     bucket = f"rl:{key_id}:{int(time.time() // 60)}"
@@ -44,7 +44,7 @@ async def check_rate_limit(key_id: str) -> bool:
     pipe.incr(bucket)
     pipe.expire(bucket, 120)
     count, _ = await pipe.execute()
-    return int(count) <= RATE_LIMIT_PER_MINUTE
+    return int(count) <= limit
 
 
 async def record_spend(scopes: list[tuple[str, str]], cost_usd: float) -> None:

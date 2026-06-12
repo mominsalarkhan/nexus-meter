@@ -25,6 +25,7 @@ class Identity:
     department: str
     cost_center: str
     project: str
+    rate_limit_per_minute: int
 
 
 def hash_key(raw_key: str) -> str:
@@ -56,4 +57,5 @@ async def resolve_identity(session: AsyncSession, raw_key: str) -> Identity | No
         department=key.department,
         cost_center=key.cost_center,
         project=key.project,
+        rate_limit_per_minute=key.rate_limit_per_minute,
     )

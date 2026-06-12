@@ -46,6 +46,7 @@ class NexusKey(Base):
     department: Mapped[str] = mapped_column(String(128), index=True)
     cost_center: Mapped[str] = mapped_column(String(64), default="")
     project: Mapped[str] = mapped_column(String(128), default="")
+    rate_limit_per_minute: Mapped[int] = mapped_column(Integer, default=300)
 
     active: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
