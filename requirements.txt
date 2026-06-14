@@ -7,4 +7,5 @@ redis>=5.2
 pydantic>=2.9
 pytest>=8.3
 pytest-asyncio>=0.24
+clickhouse-connect>=0.8
 alembic>=1.13

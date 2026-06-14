@@ -37,6 +37,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.analytics import clickhouse
 from nexus.config import get_settings
 from nexus.db.database import SessionLocal, get_session
 from nexus.db.models import Budget, UsageEvent
@@ -71,14 +72,26 @@ def _extract_bearer(request: Request, provider_name: str) -> str | None:
 async def _log_event(event_kwargs: dict, scopes: list[tuple[str, str]], cost: float) -> None:
     """Persist the usage event and bump spend counters — always off the
     caller's hot path (BackgroundTasks for buffered responses, a detached
-    asyncio task for streams)."""
+    asyncio task for streams). Dual-write: Postgres is the system of
+    record; ClickHouse gets an analytics copy and its failures are
+    swallowed so the audit trail never depends on it."""
+    event = None
     try:
         async with SessionLocal() as session:
-            session.add(UsageEvent(**event_kwargs))
+            event = UsageEvent(**event_kwargs)
+            session.add(event)
             await session.commit()
         await record_spend(scopes, cost)
     except Exception:
         logger.exception("failed to persist usage event")
+    if event is not None:
+        try:
+            await asyncio.to_thread(clickhouse.insert_event, {
+                **event_kwargs, "id": event.id, "ts": event.ts,
+            })
+        except Exception:
+            logger.warning("clickhouse insert failed (postgres copy is safe)",
+                           exc_info=True)
 
 
 def _scopes(identity: Identity) -> list[tuple[str, str]]:
@@ -184,6 +197,14 @@ async def proxy(
             body_json = {}
     classification = classify_request(provider_name, body_json)
     wants_stream = bool(body_json.get("stream"))
+
+    # Per-request attribution tags: any x-nexus-tag-* header is captured.
+    # e.g. x-nexus-tag-project: chatbot-v2  ->  tags["project"] = "chatbot-v2"
+    request_tags = {
+        k.lower().removeprefix("x-nexus-tag-"): v
+        for k, v in request.headers.items()
+        if k.lower().startswith("x-nexus-tag-")
+    }
 
     # OpenAI only reports usage on streams if the client opts in — opt in
     # for them so every streamed call is still metered.
@@ -315,7 +336,7 @@ async def proxy(
                     "status_code": status_code,
                     "policy_action": decision.action,
                     "policy_id": decision.policy_id,
-                    "tags": {"stream": True, "ttfb_ms": ttfb_ms,
+                    "tags": {**request_tags, "stream": True, "ttfb_ms": ttfb_ms,
                              **({"budget_warning": budget_warning}
                                 if budget_warning else {})},
                 }, scopes, cost))
@@ -354,7 +375,8 @@ async def proxy(
         "status_code": upstream.status_code,
         "policy_action": decision.action,
         "policy_id": decision.policy_id,
-        "tags": {"budget_warning": budget_warning} if budget_warning else {},
+        "tags": {**request_tags,
+                 **({"budget_warning": budget_warning} if budget_warning else {})},
     }, _scopes(identity), cost)
 
     response_headers["x-nexus-cost-usd"] = f"{cost:.6f}"

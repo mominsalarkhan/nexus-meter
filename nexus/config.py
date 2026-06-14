@@ -17,6 +17,13 @@ class Settings:
     # Redis (real-time spend counters, rate limits)
     redis_url: str = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 
+    # ClickHouse (analytics engine — Postgres remains the system of record)
+    clickhouse_host: str = os.getenv("CLICKHOUSE_HOST", "localhost")
+    clickhouse_port: int = int(os.getenv("CLICKHOUSE_PORT", "8123"))
+    clickhouse_user: str = os.getenv("CLICKHOUSE_USER", "nexus")
+    clickhouse_password: str = os.getenv("CLICKHOUSE_PASSWORD", "nexus")
+    clickhouse_db: str = os.getenv("CLICKHOUSE_DB", "nexus")
+
     # Upstream providers
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com")
     anthropic_base_url: str = os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")

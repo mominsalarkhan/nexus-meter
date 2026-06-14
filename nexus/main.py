@@ -1,24 +1,32 @@
 """NEXUS Meter — application entrypoint.
 
 Run locally:   uvicorn nexus.main:app --reload --port 8080
-Run via stack: docker compose up
+Run via stack: docker compose up   (Alembic migrations apply on startup)
 """
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from nexus.analytics import clickhouse
 from nexus.api.admin import router as admin_router
 from nexus.config import get_settings
-from nexus.db.database import init_db
 from nexus.proxy.router import router as proxy_router
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("nexus.main")
 settings = get_settings()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Best-effort: the proxy must start even if the analytics store is down.
+    try:
+        await asyncio.to_thread(clickhouse.init_schema)
+    except Exception:
+        logger.warning("clickhouse unavailable at startup; "
+                       "analytics will fall back to postgres", exc_info=True)
     yield
 
 

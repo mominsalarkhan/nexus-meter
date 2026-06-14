@@ -10,6 +10,8 @@ Everything the Sprint 3 React dashboard will consume:
 
 Auth: single admin bearer key for the MVP. Replace with SSO + RBAC in Phase 2.
 """
+import asyncio
+import logging
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -17,6 +19,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from nexus.analytics import clickhouse
 from nexus.config import get_settings
 from nexus.db.database import get_session
 from nexus.db.models import Budget, NexusKey, Policy, UsageEvent
@@ -24,6 +27,7 @@ from nexus.identity.resolver import generate_key
 from nexus.spend.counters import get_spend
 
 settings = get_settings()
+logger = logging.getLogger("nexus.admin")
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 
@@ -86,6 +90,15 @@ async def usage_summary(
     end: datetime | None = None,
     session: AsyncSession = Depends(get_session),
 ):
+    """Spend rollups. Served from ClickHouse (built for this); falls back
+    to Postgres transparently if the analytics store is unavailable."""
+    try:
+        rows = await asyncio.to_thread(clickhouse.summary, group_by, start, end)
+        return {"group_by": group_by, "source": "clickhouse", "rows": rows}
+    except Exception:
+        logger.warning("clickhouse summary failed; falling back to postgres",
+                       exc_info=True)
+
     column = GROUPABLE[group_by]
     stmt = select(
         column.label("group"),
@@ -103,6 +116,7 @@ async def usage_summary(
     rows = (await session.execute(stmt)).all()
     return {
         "group_by": group_by,
+        "source": "postgres",
         "rows": [
             {
                 "group": r.group,
