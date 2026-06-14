@@ -5,9 +5,11 @@ Run via stack: docker compose up   (Alembic migrations apply on startup)
 """
 import asyncio
 import logging
+import pathlib
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import FileResponse
 
 from nexus.analytics import clickhouse
 from nexus.api.admin import router as admin_router
@@ -17,6 +19,8 @@ from nexus.proxy.router import router as proxy_router
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nexus.main")
 settings = get_settings()
+
+STATIC_DIR = pathlib.Path(__file__).parent / "static"
 
 
 @asynccontextmanager
@@ -45,3 +49,10 @@ app.include_router(admin_router)
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "nexus-meter", "env": settings.environment}
+
+
+@app.get("/")
+@app.get("/dashboard")
+async def dashboard():
+    """The engineering control panel (static React, talks to /admin/*)."""
+    return FileResponse(STATIC_DIR / "dashboard.html")

@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>NEXUS — Control</title>
+<script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+  :root {
+    --bg:        #0c0f14;
+    --panel:     #141922;
+    --panel-2:   #1b2230;
+    --line:      #283143;
+    --ink:       #e6edf3;
+    --ink-dim:   #8a97a8;
+    --ink-faint: #5b6675;
+    --signal:    #3fe0a0;   /* healthy / cost figures */
+    --amber:     #f5b942;   /* budget warning */
+    --red:       #ff5d5d;   /* policy block / over budget */
+    --violet:    #8b7dff;   /* accents, classification */
+    --mono: 'SF Mono','JetBrains Mono','Fira Code',ui-monospace,Menlo,Consolas,monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: var(--mono); font-size: 13px; line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  ::selection { background: var(--signal); color: #06281c; }
+  a { color: inherit; }
+
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 24px 20px 64px; }
+
+  /* Masthead */
+  .mast {
+    display: flex; align-items: baseline; justify-content: space-between;
+    border-bottom: 1px solid var(--line); padding-bottom: 14px; margin-bottom: 4px;
+    flex-wrap: wrap; gap: 12px;
+  }
+  .mast h1 {
+    margin: 0; font-size: 15px; font-weight: 600; letter-spacing: 0.32em;
+  }
+  .mast h1 b { color: var(--signal); font-weight: 600; }
+  .mast .sub { color: var(--ink-faint); font-size: 11px; letter-spacing: 0.18em; }
+  .live { display: inline-flex; align-items: center; gap: 7px; color: var(--ink-dim); font-size: 11px; letter-spacing: 0.14em;}
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--signal); box-shadow: 0 0 0 0 rgba(63,224,160,.6); animation: pulse 2.4s infinite; }
+  @keyframes pulse { 0%{box-shadow:0 0 0 0 rgba(63,224,160,.5)} 70%{box-shadow:0 0 0 7px rgba(63,224,160,0)} 100%{box-shadow:0 0 0 0 rgba(63,224,160,0)} }
+  @media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
+
+  /* Auth bar */
+  .auth { display: flex; gap: 8px; align-items: center; margin: 18px 0 26px; }
+  .auth input {
+    flex: 1; background: var(--panel); border: 1px solid var(--line); color: var(--ink);
+    font-family: var(--mono); font-size: 12px; padding: 9px 12px; border-radius: 6px; outline: none;
+  }
+  .auth input:focus { border-color: var(--signal); }
+  .auth button {
+    background: var(--signal); color: #06281c; border: none; font-family: var(--mono);
+    font-weight: 600; font-size: 12px; letter-spacing: .08em; padding: 9px 18px;
+    border-radius: 6px; cursor: pointer;
+  }
+  .auth button:active { transform: translateY(1px); }
+
+  /* Stat strip */
+  .strip { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1px; background: var(--line); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; margin-bottom: 22px; }
+  .stat { background: var(--panel); padding: 16px 18px; }
+  .stat .k { color: var(--ink-faint); font-size: 10.5px; letter-spacing: 0.16em; text-transform: uppercase; }
+  .stat .v { font-size: 26px; margin-top: 6px; font-weight: 600; letter-spacing: -0.01em; }
+  .stat .v.cost { color: var(--signal); }
+  .stat .v small { font-size: 13px; color: var(--ink-dim); font-weight: 400; }
+
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 920px) { .grid { grid-template-columns: 1fr; } .strip { grid-template-columns: 1fr 1fr; } }
+
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+  .panel > h2 {
+    margin: 0; font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase;
+    color: var(--ink-dim); padding: 13px 16px; border-bottom: 1px solid var(--line);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .panel > h2 .seg { display: flex; gap: 2px; }
+  .panel > h2 .seg button {
+    background: transparent; border: 1px solid var(--line); color: var(--ink-dim);
+    font-family: var(--mono); font-size: 10px; letter-spacing: .1em; padding: 3px 8px;
+    cursor: pointer; border-radius: 4px; text-transform: uppercase;
+  }
+  .panel > h2 .seg button.on { background: var(--panel-2); color: var(--signal); border-color: var(--signal); }
+  .body { padding: 6px 0; }
+
+  /* Bar rows */
+  .row { display: grid; grid-template-columns: 120px 1fr 84px; gap: 12px; align-items: center; padding: 8px 16px; }
+  .row .name { color: var(--ink); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .name small { color: var(--ink-faint); }
+  .track { height: 8px; background: var(--panel-2); border-radius: 2px; overflow: hidden; }
+  .fill { height: 100%; background: linear-gradient(90deg, var(--violet), var(--signal)); border-radius: 2px; transition: width .5s ease; }
+  .row .amt { text-align: right; color: var(--signal); font-size: 12px; }
+  .row .amt small { display: block; color: var(--ink-faint); font-size: 10px; }
+
+  /* Event feed */
+  .feed { max-height: 420px; overflow-y: auto; }
+  .ev { display: grid; grid-template-columns: 58px 1fr auto; gap: 10px; padding: 9px 16px; border-bottom: 1px solid var(--panel-2); align-items: center; }
+  .ev:last-child { border-bottom: none; }
+  .ev .t { color: var(--ink-faint); font-size: 10.5px; }
+  .ev .who { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ev .who b { color: var(--ink); font-weight: 600; }
+  .ev .who span { color: var(--ink-faint); }
+  .ev .meta { text-align: right; font-size: 11px; }
+  .pill { display: inline-block; font-size: 9.5px; letter-spacing: .06em; padding: 2px 6px; border-radius: 3px; text-transform: uppercase; }
+  .pill.allow { color: var(--signal); background: rgba(63,224,160,.10); }
+  .pill.block { color: var(--red); background: rgba(255,93,93,.12); }
+  .pill.warn  { color: var(--amber); background: rgba(245,185,66,.12); }
+  .pill.pii   { color: var(--red); border: 1px solid rgba(255,93,93,.4); }
+  .pill.cls   { color: var(--violet); background: rgba(139,125,255,.12); }
+  .cst { color: var(--signal); font-size: 11px; }
+  .cst.zero { color: var(--ink-faint); }
+
+  .empty { color: var(--ink-faint); text-align: center; padding: 40px 16px; font-size: 12px; }
+  .err { color: var(--red); background: rgba(255,93,93,.08); border: 1px solid rgba(255,93,93,.3); padding: 10px 14px; border-radius: 6px; font-size: 12px; margin-bottom: 18px; }
+  .src { font-size: 9.5px; color: var(--ink-faint); letter-spacing: .1em; }
+  .src b { color: var(--violet); }
+  .feed::-webkit-scrollbar { width: 8px; }
+  .feed::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const { useState, useEffect, useCallback, useRef } = React;
+
+const fmtUSD = (n) => {
+  if (n == null) return "$0";
+  if (n >= 1) return "$" + n.toLocaleString(undefined,{maximumFractionDigits:2});
+  if (n >= 0.01) return "$" + n.toFixed(3);
+  return "$" + n.toFixed(5);
+};
+const fmtNum = (n) => (n||0).toLocaleString();
+const timeOf = (iso) => { try { return new Date(iso).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"}); } catch { return "--"; } };
+
+function api(path, key) {
+  return fetch(path, { headers: { Authorization: "Bearer " + key } })
+    .then(r => { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); });
+}
+
+function App() {
+  const [key, setKey] = useState("");
+  const [active, setActive] = useState(false);
+  const [err, setErr] = useState("");
+  const [groupBy, setGroupBy] = useState("department");
+  const [summary, setSummary] = useState({ rows: [], source: "" });
+  const [events, setEvents] = useState([]);
+  const timer = useRef(null);
+
+  const load = useCallback((k, gb) => {
+    Promise.all([
+      api(`/admin/usage/summary?group_by=${gb}`, k),
+      api(`/admin/usage/events?limit=40`, k),
+    ]).then(([s, e]) => {
+      setSummary(s); setEvents(e.events || []); setErr(""); setActive(true);
+    }).catch(() => { setErr("Could not load — check the admin key and that NEXUS is running."); setActive(false); });
+  }, []);
+
+  const connect = () => { if (key.trim()) load(key.trim(), groupBy); };
+
+  useEffect(() => {
+    if (!active) return;
+    timer.current = setInterval(() => load(key.trim(), groupBy), 5000);
+    return () => clearInterval(timer.current);
+  }, [active, key, groupBy, load]);
+
+  useEffect(() => { if (active) load(key.trim(), groupBy); }, [groupBy]); // eslint-disable-line
+
+  const rows = summary.rows || [];
+  const totalCost = rows.reduce((a,r)=>a+(r.cost_usd||0),0);
+  const totalCalls = rows.reduce((a,r)=>a+(r.calls||0),0);
+  const totalTokens = rows.reduce((a,r)=>a+(r.input_tokens||0)+(r.output_tokens||0),0);
+  const blocked = events.filter(e=>e.policy_action==="block").length;
+  const maxCost = Math.max(...rows.map(r=>r.cost_usd||0), 0.0000001);
+
+  return (
+    <div className="wrap">
+      <div className="mast">
+        <div>
+          <h1><b>NEXUS</b> · CONTROL</h1>
+          <div className="sub">AI SPEND &amp; GOVERNANCE</div>
+        </div>
+        <div className="live"><span className="dot"></span> {active ? "LIVE · 5s REFRESH" : "DISCONNECTED"}</div>
+      </div>
+
+      <div className="auth">
+        <input
+          type="password" value={key} placeholder="admin key  (Authorization: Bearer …)"
+          onChange={e=>setKey(e.target.value)} onKeyDown={e=>e.key==="Enter"&&connect()} />
+        <button onClick={connect}>Connect</button>
+      </div>
+
+      {err && <div className="err">{err}</div>}
+
+      {active && <>
+        <div className="strip">
+          <div className="stat"><div className="k">Spend · month</div><div className="v cost">{fmtUSD(totalCost)}</div></div>
+          <div className="stat"><div className="k">Calls</div><div className="v">{fmtNum(totalCalls)}</div></div>
+          <div className="stat"><div className="k">Tokens</div><div className="v">{fmtNum(totalTokens)} <small>in+out</small></div></div>
+          <div className="stat"><div className="k">Blocked · recent</div><div className="v" style={{color: blocked?'var(--red)':'var(--ink)'}}>{blocked}</div></div>
+        </div>
+
+        <div className="grid">
+          <div className="panel">
+            <h2>
+              <span>Spend by {groupBy}</span>
+              <span className="seg">
+                {["department","team","model","user"].map(g=>(
+                  <button key={g} className={groupBy===g?"on":""} onClick={()=>setGroupBy(g)}>{g}</button>
+                ))}
+              </span>
+            </h2>
+            <div className="body">
+              {rows.length===0 && <div className="empty">No usage recorded yet. Route a call through the proxy.</div>}
+              {rows.map((r,i)=>(
+                <div className="row" key={i}>
+                  <div className="name">{r.group||"—"} <small>· {r.calls}×</small></div>
+                  <div className="track"><div className="fill" style={{width: Math.max(3,(r.cost_usd/maxCost)*100)+"%"}}></div></div>
+                  <div className="amt">{fmtUSD(r.cost_usd)}<small>{fmtNum(r.input_tokens+r.output_tokens)} tok</small></div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="panel">
+            <h2><span>Live event feed</span>
+              <span className="src">SOURCE · <b>{summary.source||"—"}</b></span>
+            </h2>
+            <div className="body feed">
+              {events.length===0 && <div className="empty">Waiting for traffic…</div>}
+              {events.map(e=>(
+                <div className="ev" key={e.id}>
+                  <div className="t">{timeOf(e.ts)}</div>
+                  <div className="who">
+                    <b>{e.user_id}</b> <span>· {e.department}</span><br/>
+                    <span>{e.model}</span>
+                    {e.data_classification && e.data_classification!=="public" && e.data_classification!=="unclassified" &&
+                      <span className={"pill "+(e.data_classification==="pii"?"pii":"cls")} style={{marginLeft:6}}>{e.data_classification}</span>}
+                  </div>
+                  <div className="meta">
+                    <span className={"pill "+e.policy_action}>{e.policy_action}</span><br/>
+                    <span className={"cst"+(e.cost_usd>0?"":" zero")}>{fmtUSD(e.cost_usd)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      </>}
+
+      {!active && !err && <div className="empty" style={{marginTop:40}}>Enter your admin key to view the control panel.</div>}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
