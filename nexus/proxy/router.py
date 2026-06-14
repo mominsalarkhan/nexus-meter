@@ -56,6 +56,11 @@ _client = httpx.AsyncClient(timeout=settings.upstream_timeout_seconds)
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+    # httpx transparently decompresses the upstream body, so the original
+    # content-encoding (gzip/br) no longer describes the bytes we forward.
+    # Passing it through makes strict clients (the official SDKs) try to
+    # decompress plain JSON and fail. Drop it for buffered responses.
+    "content-encoding",
 }
 
 

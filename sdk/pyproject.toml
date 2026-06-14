@@ -1,0 +1,20 @@
+[project]
+name = "nexus-sdk"
+version = "0.1.0"
+description = "Drop-in governed OpenAI/Anthropic clients routed through the NEXUS proxy."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []  # provider SDKs are optional extras — you only need the one you use
+
+[project.optional-dependencies]
+anthropic = ["anthropic>=0.40"]
+openai = ["openai>=1.50"]
+all = ["anthropic>=0.40", "openai>=1.50"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["nexus_sdk*"]
