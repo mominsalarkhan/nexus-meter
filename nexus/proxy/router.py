@@ -45,6 +45,7 @@ from nexus.identity.resolver import Identity, resolve_identity
 from nexus.policy.classifier import classify_request
 from nexus.policy.engine import evaluate
 from nexus.proxy.providers import PROVIDERS, compute_cost, extract_usage
+from nexus.shadow import detector as shadow
 from nexus.spend.counters import check_budgets, check_rate_limit, record_spend
 
 logger = logging.getLogger("nexus.proxy")
@@ -183,6 +184,24 @@ async def proxy(
     if identity is None:
         return JSONResponse({"error": "invalid or revoked NEXUS key"}, status_code=401)
 
+    # ── 1b. Shadow-AI: origin anomaly check ──────────────────────────────
+    # Detect a NEXUS key arriving from a never-before-seen source IP once a
+    # baseline exists. Best-effort — never blocks traffic, only flags.
+    src_ip = shadow.client_ip(
+        request.headers, request.client.host if request.client else None
+    )
+    shadow_flag = None
+    try:
+        shadow_flag = await shadow.observe(identity.key_id, src_ip)
+        if shadow_flag:
+            await shadow.push_flag(shadow_flag, {
+                "user_id": identity.user_id,
+                "team": identity.team,
+                "department": identity.department,
+            })
+    except Exception:
+        logger.warning("shadow detection failed", exc_info=True)
+
     # ── 2. Rate limit (Redis hot path) ───────────────────────────────────
     try:
         if not await check_rate_limit(identity.key_id, identity.rate_limit_per_minute):
@@ -210,6 +229,8 @@ async def proxy(
         for k, v in request.headers.items()
         if k.lower().startswith("x-nexus-tag-")
     }
+    if shadow_flag:
+        request_tags["shadow_origin"] = src_ip
 
     # OpenAI only reports usage on streams if the client opts in — opt in
     # for them so every streamed call is still metered.

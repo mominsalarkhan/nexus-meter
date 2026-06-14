@@ -118,8 +118,22 @@
 
   .empty { color: var(--ink-faint); text-align: center; padding: 40px 16px; font-size: 12px; }
   .err { color: var(--red); background: rgba(255,93,93,.08); border: 1px solid rgba(255,93,93,.3); padding: 10px 14px; border-radius: 6px; font-size: 12px; margin-bottom: 18px; }
+
+  /* Budget alerts banner */
+  .alerts { display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; }
+  .alert { display: flex; align-items: center; gap: 12px; padding: 11px 14px; border-radius: 7px; font-size: 12px; }
+  .alert.warning  { background: rgba(245,185,66,.09); border: 1px solid rgba(245,185,66,.35); }
+  .alert.critical { background: rgba(255,93,93,.10); border: 1px solid rgba(255,93,93,.40); }
+  .alert .badge { font-size: 9.5px; letter-spacing: .12em; text-transform: uppercase; padding: 3px 8px; border-radius: 4px; font-weight: 600; }
+  .alert.warning  .badge { background: var(--amber); color: #3a2a04; }
+  .alert.critical .badge { background: var(--red); color: #350808; }
+  .alert .msg { flex: 1; color: var(--ink); }
+  .alert .msg b { font-weight: 600; }
+  .alert .msg span { color: var(--ink-dim); }
+  .alert .atime { color: var(--ink-faint); font-size: 10.5px; }
   .src { font-size: 9.5px; color: var(--ink-faint); letter-spacing: .1em; }
   .src b { color: var(--violet); }
+  .note { padding: 10px 16px 14px; color: var(--ink-faint); font-size: 10.5px; line-height: 1.6; border-top: 1px solid var(--panel-2); }
   .feed::-webkit-scrollbar { width: 8px; }
   .feed::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
 </style>
@@ -150,14 +164,20 @@ function App() {
   const [groupBy, setGroupBy] = useState("department");
   const [summary, setSummary] = useState({ rows: [], source: "" });
   const [events, setEvents] = useState([]);
+  const [alerts, setAlerts] = useState([]);
+  const [flags, setFlags] = useState([]);
   const timer = useRef(null);
 
   const load = useCallback((k, gb) => {
     Promise.all([
       api(`/admin/usage/summary?group_by=${gb}`, k),
       api(`/admin/usage/events?limit=40`, k),
-    ]).then(([s, e]) => {
-      setSummary(s); setEvents(e.events || []); setErr(""); setActive(true);
+      api(`/admin/alerts?limit=10`, k),
+      api(`/admin/shadow/flags?limit=12`, k),
+    ]).then(([s, e, a, f]) => {
+      setSummary(s); setEvents(e.events || []); setAlerts(a.alerts || []);
+      setFlags(f.flags || []);
+      setErr(""); setActive(true);
     }).catch(() => { setErr("Could not load — check the admin key and that NEXUS is running."); setActive(false); });
   }, []);
 
@@ -198,6 +218,20 @@ function App() {
       {err && <div className="err">{err}</div>}
 
       {active && <>
+        {alerts.length > 0 &&
+          <div className="alerts">
+            {alerts.map((a,i)=>(
+              <div className={"alert "+a.level} key={i}>
+                <span className="badge">{a.level}</span>
+                <span className="msg">
+                  <b>{a.scope_type} {a.scope_value}</b> at <b>{a.pct}%</b> of budget
+                  <span> · ${Number(a.spend).toLocaleString(undefined,{minimumFractionDigits:2})} of ${Number(a.limit).toLocaleString()}</span>
+                </span>
+                <span className="atime">{timeOf(a.ts)}</span>
+              </div>
+            ))}
+          </div>}
+
         <div className="strip">
           <div className="stat"><div className="k">Spend · month</div><div className="v cost">{fmtUSD(totalCost)}</div></div>
           <div className="stat"><div className="k">Calls</div><div className="v">{fmtNum(totalCalls)}</div></div>
@@ -249,6 +283,31 @@ function App() {
                 </div>
               ))}
             </div>
+          </div>
+        </div>
+
+        <div className="panel" style={{marginTop:18}}>
+          <h2><span>Shadow-AI · origin anomalies</span>
+            <span className="src">{flags.length} flagged</span>
+          </h2>
+          <div className="body">
+            {flags.length===0 &&
+              <div className="empty">No origin anomalies. Flags appear when a key is used from a new source IP after its baseline is set.</div>}
+            {flags.map((f,i)=>(
+              <div className="ev" key={i}>
+                <div className="t">{timeOf(f.ts)}</div>
+                <div className="who">
+                  <b>{f.user_id}</b> <span>· {f.department}</span><br/>
+                  <span>new origin {f.ip} · {f.known_origins} known</span>
+                </div>
+                <div className="meta"><span className="pill warn">new-origin</span></div>
+              </div>
+            ))}
+          </div>
+          <div className="note">
+            NEXUS flags anomalies in traffic it sees. Calls that bypass the proxy entirely
+            (e.g. a personal key hitting the provider directly) require network egress controls
+            at deploy time — allowlist NEXUS as the only route to provider domains.
           </div>
         </div>
       </>}

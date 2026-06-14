@@ -226,3 +226,26 @@ async def live_spend(
         "scope_value": scope_value,
         "month_to_date_usd": round(await get_spend(scope_type, scope_value), 4),
     }
+
+
+@router.get("/alerts", dependencies=[Depends(require_admin)])
+async def recent_alerts(limit: int = Query(20, le=50)):
+    """Recent budget alerts for the dashboard panel."""
+    from nexus.alerts import state
+    return {"alerts": await state.get_recent(limit)}
+
+
+@router.get("/shadow/flags", dependencies=[Depends(require_admin)])
+async def shadow_flags(limit: int = Query(20, le=50)):
+    """Recent shadow-AI / origin-anomaly flags for the dashboard."""
+    from nexus.shadow import detector
+    return {"flags": await detector.get_flags(limit)}
+
+
+@router.post("/alerts/check", dependencies=[Depends(require_admin)])
+async def trigger_check():
+    """Run one budget-monitor pass immediately (don't wait for the interval).
+    Handy for demos and for re-evaluating right after a budget change."""
+    from nexus.alerts.monitor import check_once
+    fired = await check_once()
+    return {"checked": True, "alerts_fired": fired}

@@ -37,6 +37,23 @@ class Settings:
     # Admin
     admin_api_key: str = os.getenv("NEXUS_ADMIN_KEY", "change-me-in-prod")
 
+    # ── Budget alerting ──────────────────────────────────────────────
+    # Monitor checks every active budget against live spend on this cadence.
+    alert_interval_seconds: int = int(os.getenv("ALERT_INTERVAL", "60"))
+    # Fractions of the monthly limit that trip warning / critical alerts.
+    alert_warn_ratio: float = float(os.getenv("ALERT_WARN_RATIO", "0.8"))
+    alert_critical_ratio: float = float(os.getenv("ALERT_CRITICAL_RATIO", "1.0"))
+
+    # Slack: paste an incoming-webhook URL to get pings. Empty = disabled.
+    slack_webhook_url: str = os.getenv("SLACK_WEBHOOK_URL", "")
+
+    # Email (SMTP): all five must be set for email to send. Empty = disabled.
+    smtp_host: str = os.getenv("SMTP_HOST", "")
+    smtp_port: int = int(os.getenv("SMTP_PORT", "587"))
+    smtp_user: str = os.getenv("SMTP_USER", "")
+    smtp_password: str = os.getenv("SMTP_PASSWORD", "")
+    alert_email_to: str = os.getenv("ALERT_EMAIL_TO", "")
+
 
 @lru_cache
 def get_settings() -> Settings:

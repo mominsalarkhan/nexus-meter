@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
 
+from nexus.alerts.monitor import run_monitor
 from nexus.analytics import clickhouse
 from nexus.api.admin import router as admin_router
 from nexus.config import get_settings
@@ -31,7 +32,15 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.warning("clickhouse unavailable at startup; "
                        "analytics will fall back to postgres", exc_info=True)
-    yield
+    monitor = asyncio.create_task(run_monitor())
+    try:
+        yield
+    finally:
+        monitor.cancel()
+        try:
+            await monitor
+        except asyncio.CancelledError:
+            pass
 
 
 app = FastAPI(
