@@ -65,3 +65,9 @@ async def health():
 async def dashboard():
     """The engineering control panel (static React, talks to /admin/*)."""
     return FileResponse(STATIC_DIR / "dashboard.html")
+
+
+@app.get("/finance")
+async def finance():
+    """The CFO / finance view — cost vs. return, exportable to PDF."""
+    return FileResponse(STATIC_DIR / "finance.html")

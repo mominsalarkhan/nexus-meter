@@ -160,3 +160,53 @@ def summary(group_by: str, start: datetime | None, end: datetime | None) -> list
         }
         for r in result.result_rows
     ]
+
+
+def _time_filter(start, end):
+    where, params = [], {}
+    if start:
+        where.append("ts >= %(start)s"); params["start"] = start
+    if end:
+        where.append("ts <= %(end)s"); params["end"] = end
+    return (("WHERE " + " AND ".join(where)) if where else ""), params
+
+
+def totals(start: datetime | None, end: datetime | None) -> dict:
+    """Whole-org rollup for the finance view."""
+    where_sql, params = _time_filter(start, end)
+    result = get_client().query(
+        f"""
+        SELECT count() AS calls,
+               sum(cost_usd) AS cost,
+               sum(input_tokens + output_tokens) AS tokens,
+               countIf(status_code = 200) AS ok,
+               countIf(policy_action = 'block') AS blocked
+        FROM usage_events {where_sql}
+        """,
+        parameters=params,
+    )
+    r = result.result_rows[0] if result.result_rows else (0, 0, 0, 0, 0)
+    return {
+        "calls": int(r[0] or 0),
+        "cost_usd": round(float(r[1] or 0), 4),
+        "tokens": int(r[2] or 0),
+        "successful_calls": int(r[3] or 0),
+        "blocked_calls": int(r[4] or 0),
+    }
+
+
+def outcome_counts(start: datetime | None, end: datetime | None) -> dict[str, int]:
+    """Count successful calls per outcome tag (tags JSON has key 'outcome').
+    Only status 200 calls count toward value — a blocked call produced nothing."""
+    where_sql, params = _time_filter(start, end)
+    extra = "status_code = 200 AND JSONHas(tags, 'outcome')"
+    where_sql = (where_sql + " AND " + extra) if where_sql else ("WHERE " + extra)
+    result = get_client().query(
+        f"""
+        SELECT JSONExtractString(tags, 'outcome') AS outcome, count() AS n
+        FROM usage_events {where_sql}
+        GROUP BY outcome ORDER BY n DESC
+        """,
+        parameters=params,
+    )
+    return {row[0]: int(row[1]) for row in result.result_rows if row[0]}

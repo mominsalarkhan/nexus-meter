@@ -242,6 +242,65 @@ async def shadow_flags(limit: int = Query(20, le=50)):
     return {"flags": await detector.get_flags(limit)}
 
 
+# ── Finance / ROI ────────────────────────────────────────────────────────
+
+class OutcomeValue(BaseModel):
+    outcome: str
+    value_usd: float = Field(..., ge=0)
+
+
+class Baseline(BaseModel):
+    minutes_saved_per_call: float = Field(..., gt=0)
+    hourly_rate_usd: float = Field(..., gt=0)
+
+
+@router.get("/finance/roi", dependencies=[Depends(require_admin)])
+async def finance_roi(
+    start: datetime | None = None,
+    end: datetime | None = None,
+):
+    """The CFO view: cost, both ROI models, and the inputs behind each.
+    Reads aggregates from ClickHouse; falls back to an empty rollup if the
+    analytics store is unavailable."""
+    from nexus.analytics import clickhouse
+    from nexus.roi import engine
+
+    try:
+        tot = await asyncio.to_thread(clickhouse.totals, start, end)
+        outcomes = await asyncio.to_thread(clickhouse.outcome_counts, start, end)
+    except Exception:
+        logger.warning("finance rollup: clickhouse unavailable", exc_info=True)
+        tot = {"calls": 0, "cost_usd": 0.0, "tokens": 0,
+               "successful_calls": 0, "blocked_calls": 0}
+        outcomes = {}
+
+    values = await engine.get_outcome_values()
+    baseline = await engine.get_baseline()
+
+    return {
+        "period": {"start": start.isoformat() if start else None,
+                   "end": end.isoformat() if end else None},
+        "totals": tot,
+        "outcome_roi": engine.compute_outcome_roi(outcomes, values, tot["cost_usd"]),
+        "baseline_roi": engine.compute_baseline_roi(
+            tot["successful_calls"], tot["cost_usd"], baseline),
+        "outcome_values": values,
+    }
+
+
+@router.post("/finance/outcome-value", dependencies=[Depends(require_admin)])
+async def set_outcome_value(body: OutcomeValue):
+    from nexus.roi import engine
+    values = await engine.set_outcome_value(body.outcome, body.value_usd)
+    return {"outcome_values": values}
+
+
+@router.post("/finance/baseline", dependencies=[Depends(require_admin)])
+async def set_baseline(body: Baseline):
+    from nexus.roi import engine
+    return await engine.set_baseline(body.minutes_saved_per_call, body.hourly_rate_usd)
+
+
 @router.post("/alerts/check", dependencies=[Depends(require_admin)])
 async def trigger_check():
     """Run one budget-monitor pass immediately (don't wait for the interval).
