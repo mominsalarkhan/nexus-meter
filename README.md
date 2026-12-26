@@ -12,7 +12,8 @@ Employee / App ──> NEXUS Meter ──> OpenAI / Anthropic
                       ├─ Data classification   (pii / confidential / code / public)
                       ├─ Policy engine         (allow / warn / block)
                       ├─ Rate limit + budgets  (Redis hot path)
-                      └─ Usage event log       (Postgres system of record)
+                      ├─ Usage event log       (Postgres system of record)
+                      └─ Live event stream     (Kafka -> Flink, optional)
 ```
 
 ## Performance
@@ -110,6 +111,33 @@ Auth: `Authorization: Bearer $NEXUS_ADMIN_KEY`. Interactive docs at `/docs`.
 {"name": "warn-flagship", "action": "warn", "priority": 50,
  "match": {"model": ["gpt-4o", "claude-opus-4-8"]}}
 ```
+
+## Live spend stream (Kafka + Flink)
+
+Optional. NEXUS publishes every usage event to Kafka, and a Flink SQL job
+([streaming/job.sql](streaming/job.sql)) turns them into live totals.
+
+```
+NEXUS ──> nexus.usage ──> Flink ──┬─> nexus.spend.1m      cost per user per minute
+                                  └─> nexus.spend.alerts  over $1 in one minute
+```
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.streaming.yml up --build
+sh streaming/check.sh   # end-to-end test with a fake provider, no API keys
+```
+
+- **Why, when budgets already use Redis:** those are monthly totals. This catches
+  a runaway script within about a minute, and other systems can read the same
+  topic without touching NEXUS.
+- **Keyed by user**, so each user's events stay in order in one partition.
+- **Event time, not arrival time.** Windows wait 5 seconds for late events.
+  Anything later is left out of the live totals but is still in Postgres.
+- **Kafka being down never blocks a call.** Events wait in memory and are retried.
+- **At least once.** A retry can send an event twice, so live totals can run
+  slightly high after a failure. Postgres stays the source of truth.
+- **Local setup only:** one Kafka broker and one Flink JobManager. If the
+  JobManager restarts, submit the job again.
 
 ## Design decisions
 

@@ -24,6 +24,10 @@ class Settings:
     clickhouse_password: str = os.getenv("CLICKHOUSE_PASSWORD", "nexus")
     clickhouse_db: str = os.getenv("CLICKHOUSE_DB", "nexus")
 
+    # Kafka (live stream of usage events). Empty = streaming off.
+    kafka_bootstrap: str = os.getenv("KAFKA_BOOTSTRAP", "")
+    kafka_topic: str = os.getenv("KAFKA_TOPIC", "nexus.usage")
+
     # Upstream providers
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "https://api.openai.com")
     anthropic_base_url: str = os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com")

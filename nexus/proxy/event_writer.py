@@ -8,6 +8,8 @@ and one task writes them in batches.
   - Redis spend counters: updated once per batch.
   - Postgres (system of record): kept in the queue and retried until it works.
   - ClickHouse (analytics copy): written separately, so it can't slow Postgres.
+  - Kafka (live stream, optional): also separate. Read by the Flink job in
+    streaming/job.sql.
 
 Trade-off: a hard crash can lose events still in the queue, which normally
 covers one FLUSH_INTERVAL. A normal shutdown writes everything first.
@@ -23,17 +25,21 @@ from sqlalchemy import text
 from sqlalchemy.dialects.postgresql import insert
 
 from nexus.analytics import clickhouse
+from nexus.config import get_settings
 from nexus.db.database import SessionLocal
 from nexus.db.models import UsageEvent
 from nexus.spend.counters import record_spend_totals
+from nexus.streaming import kafka
 
 logger = logging.getLogger("nexus.events")
+settings = get_settings()
 
 FLUSH_INTERVAL = 0.2      # seconds
 MAX_BATCH = 500
 MAX_PENDING = 200_000     # memory limit if a store is down for a long time
 CLICKHOUSE_ATTEMPTS = 5
 CLICKHOUSE_RETRY = 0.5    # seconds, grows with each attempt
+KAFKA_TIMEOUT = 10        # seconds for one batch
 
 DEFAULTS = {
     "cost_center": "", "project": "", "input_tokens": 0, "output_tokens": 0,
@@ -64,6 +70,7 @@ class EventWriter:
     def __init__(self):
         self._postgres: deque[dict] = deque()
         self._clickhouse: deque[dict] = deque()
+        self._kafka: deque[dict] = deque()
         self._spend: dict[tuple[str, str], float] = defaultdict(float)
         self._workers: list[tuple[asyncio.Task, asyncio.Event]] = []
 
@@ -82,13 +89,16 @@ class EventWriter:
                 self._spend[scope] += cost
 
     def start(self) -> None:
-        for flush in (self._flush_main, self._flush_clickhouse):
+        flushes = [self._flush_main, self._flush_clickhouse]
+        if settings.kafka_bootstrap:
+            flushes.append(self._flush_kafka)
+        for flush in flushes:
             stop = asyncio.Event()
             self._workers.append((asyncio.create_task(self._run(flush, stop)), stop))
 
     async def stop(self, timeout: float = 10) -> None:
         """Write what's left, then stop. Postgres goes first because it feeds
-        the ClickHouse queue."""
+        the ClickHouse and Kafka queues."""
         for task, stop in self._workers:
             stop.set()
             try:
@@ -96,9 +106,9 @@ class EventWriter:
             except Exception:
                 logger.error("event writer did not finish in time")
         self._workers.clear()
-        if self._postgres or self._clickhouse:
-            logger.error("shutdown lost %d postgres and %d clickhouse events",
-                         len(self._postgres), len(self._clickhouse))
+        if self._postgres or self._clickhouse or self._kafka:
+            logger.error("shutdown lost %d postgres, %d clickhouse and %d kafka events",
+                         len(self._postgres), len(self._clickhouse), len(self._kafka))
 
     async def _run(self, flush, stop: asyncio.Event) -> None:
         delay = FLUSH_INTERVAL
@@ -131,6 +141,11 @@ class EventWriter:
                 self._clickhouse.extend(saved)
             else:
                 logger.error("clickhouse queue full, skipping %d analytics rows", len(saved))
+            if settings.kafka_bootstrap:
+                if len(self._kafka) < MAX_PENDING:
+                    self._kafka.extend(saved)
+                else:
+                    logger.error("kafka queue full, skipping %d events", len(saved))
 
     async def _insert_one_by_one(self, batch: list[dict]) -> list[dict]:
         """One bad row must not block the rest."""
@@ -172,6 +187,14 @@ class EventWriter:
                         await asyncio.sleep(CLICKHOUSE_RETRY * attempt)
             for _ in batch:
                 self._clickhouse.popleft()
+
+    async def _flush_kafka(self) -> None:
+        while self._kafka:
+            batch = list(islice(self._kafka, MAX_BATCH))
+            # If this fails the batch stays queued and _run tries it again.
+            await asyncio.wait_for(kafka.publish(batch), KAFKA_TIMEOUT)
+            for _ in batch:
+                self._kafka.popleft()
 
 
 writer = EventWriter()

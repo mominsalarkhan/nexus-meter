@@ -18,6 +18,7 @@ from nexus.config import get_settings
 from nexus.proxy import upstream
 from nexus.proxy.event_writer import writer
 from nexus.proxy.router import router as proxy_router
+from nexus.streaming import kafka
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("nexus.main")
@@ -46,6 +47,7 @@ async def lifespan(app: FastAPI):
             pass
         await upstream.close()
         await writer.stop()  # save queued usage events before exiting
+        await kafka.close()
 
 
 app = FastAPI(

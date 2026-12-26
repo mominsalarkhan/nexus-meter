@@ -1,5 +1,7 @@
 """Tests for the cache and the batched event writer. No DB or Redis needed."""
 import asyncio
+import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -120,6 +122,52 @@ def test_clickhouse_retries(stores):
         await w.stop()
     asyncio.run(run())
     assert len(stores.clickhouse) == 1
+
+
+def test_kafka_outage_does_not_stop_the_audit_log(stores, monkeypatch):
+    """Events wait in the queue and go out once Kafka is back."""
+    published, up = [], False
+
+    async def publish(rows):
+        if not up:
+            raise ConnectionError("kafka down")
+        published.extend(rows)
+
+    monkeypatch.setattr(event_writer.settings, "kafka_bootstrap", "kafka:9092")
+    monkeypatch.setattr(event_writer.kafka, "publish", publish)
+
+    async def run():
+        nonlocal up
+        w = EventWriter()
+        w.start()
+        for _ in range(1200):
+            w.submit(EVENT, SCOPES, 0)
+        await asyncio.sleep(0.05)
+        assert len(stores.postgres) == 1200 and published == []
+        up = True
+        await w.stop()
+    asyncio.run(run())
+    assert [r["id"] for r in published] == [r["id"] for r in stores.postgres]
+
+
+def test_kafka_is_off_by_default(stores):
+    async def run():
+        w = EventWriter()
+        w.start()
+        w.submit(EVENT, SCOPES, 0)
+        await w.stop()
+        assert not w._kafka
+    asyncio.run(run())
+
+
+def test_kafka_message():
+    ts = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    key, value = event_writer.kafka.encode(
+        {**EVENT, "id": "1", "ts": ts, "cost_usd": 0.5, "tags": {"note": "private"}})
+    body = json.loads(value)
+    assert key == b"u"
+    assert body["ts_ms"] == 1798761600000 and body["cost_usd"] == 0.5
+    assert "tags" not in body
 
 
 def test_cache_loads_once_under_concurrency():
