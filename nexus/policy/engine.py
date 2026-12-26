@@ -46,10 +46,19 @@ def _matches(rule_match: dict, context: dict) -> bool:
 async def evaluate(session: AsyncSession, context: dict) -> PolicyDecision:
     """Return the decision of the highest-priority (lowest number) matching
     rule. No match -> allow."""
+    return decide(await load_policies(session), context)
+
+
+async def load_policies(session: AsyncSession) -> list[Policy]:
     result = await session.execute(
         select(Policy).where(Policy.active.is_(True)).order_by(Policy.priority)
     )
-    for policy in result.scalars():
+    return list(result.scalars())
+
+
+def decide(policies: list[Policy], context: dict) -> PolicyDecision:
+    """First matching rule wins. Policies must be sorted by priority."""
+    for policy in policies:
         if _matches(policy.match, context):
             return PolicyDecision(
                 action=policy.action,

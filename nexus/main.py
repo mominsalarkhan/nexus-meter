@@ -15,6 +15,8 @@ from nexus.alerts.monitor import run_monitor
 from nexus.analytics import clickhouse
 from nexus.api.admin import router as admin_router
 from nexus.config import get_settings
+from nexus.proxy import upstream
+from nexus.proxy.event_writer import writer
 from nexus.proxy.router import router as proxy_router
 
 logging.basicConfig(level=logging.INFO)
@@ -32,6 +34,7 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.warning("clickhouse unavailable at startup; "
                        "analytics will fall back to postgres", exc_info=True)
+    writer.start()
     monitor = asyncio.create_task(run_monitor())
     try:
         yield
@@ -41,6 +44,8 @@ async def lifespan(app: FastAPI):
             await monitor
         except asyncio.CancelledError:
             pass
+        await upstream.close()
+        await writer.stop()  # save queued usage events before exiting
 
 
 app = FastAPI(

@@ -7,9 +7,9 @@ Keys:
   spend:{scope_type}:{scope_value}:{YYYY-MM}   float USD, expires after ~40 days
   rl:{key_id}:{epoch_minute}                   int, expires after 120s
 
-Budget checks read the counter that the previous call incremented, so
-enforcement lags one request behind actual spend — acceptable for monthly
-budgets, and it keeps the hot path to two cheap Redis ops.
+Counters are updated in batches (see proxy/event_writer.py), so budget
+enforcement lags actual spend by a fraction of a second. That is fine for
+monthly budgets and keeps the hot path cheap.
 """
 import time
 from datetime import datetime, timezone
@@ -21,7 +21,6 @@ from nexus.config import get_settings
 settings = get_settings()
 _redis: aioredis.Redis | None = None
 
-RATE_LIMIT_PER_MINUTE = 300  # per nexus key; make per-key configurable post-MVP
 MONTH_TTL_SECONDS = 40 * 24 * 3600
 
 
@@ -36,28 +35,36 @@ def _month() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m")
 
 
-async def check_rate_limit(key_id: str, limit: int = RATE_LIMIT_PER_MINUTE) -> bool:
-    """Fixed-window per-minute limiter. True = allowed."""
-    r = get_redis()
+async def bump_config_version() -> None:
+    await get_redis().incr("nexus:config-version")
+
+
+async def hot_path(
+    key_id: str, scopes: list[tuple[str, str]]
+) -> tuple[int, str, dict[tuple[str, str], float]]:
+    """Everything the proxy needs from Redis for one call, in one round trip.
+    Returns (calls this minute, config version, month-to-date spend per scope)."""
     bucket = f"rl:{key_id}:{int(time.time() // 60)}"
-    pipe = r.pipeline()
+    month = _month()
+    pipe = get_redis().pipeline(transaction=False)
     pipe.incr(bucket)
     pipe.expire(bucket, 120)
-    count, _ = await pipe.execute()
-    return int(count) <= limit
+    pipe.get("nexus:config-version")
+    for scope_type, scope_value in scopes:
+        pipe.get(f"spend:{scope_type}:{scope_value}:{month}")
+    count, _, version, *spends = await pipe.execute()
+    return int(count), version or "0", {
+        scope: float(value or 0) for scope, value in zip(scopes, spends)}
 
 
-async def record_spend(scopes: list[tuple[str, str]], cost_usd: float) -> None:
-    """Increment monthly spend counters for every scope this call belongs to:
-    [('user', uid), ('team', team), ('department', dept)]."""
-    if cost_usd <= 0:
-        return
+async def record_spend_totals(totals: dict[tuple[str, str], float]) -> None:
+    """Add one batch of spend, already summed per scope."""
     r = get_redis()
     month = _month()
     pipe = r.pipeline()
-    for scope_type, scope_value in scopes:
+    for (scope_type, scope_value), cost in totals.items():
         key = f"spend:{scope_type}:{scope_value}:{month}"
-        pipe.incrbyfloat(key, cost_usd)
+        pipe.incrbyfloat(key, cost)
         pipe.expire(key, MONTH_TTL_SECONDS)
     await pipe.execute()
 
@@ -68,20 +75,22 @@ async def get_spend(scope_type: str, scope_value: str) -> float:
     return float(value) if value else 0.0
 
 
-async def check_budgets(budgets: list, scopes: dict[str, str]) -> tuple[bool, str | None]:
-    """Check active budgets against live Redis counters.
-    Returns (allowed, violation_message). Soft budgets never block."""
+def check_budgets(
+    budgets: list, spend: dict[tuple[str, str], float]
+) -> tuple[bool, str | None]:
+    """Check budgets against current spend. `spend` only has the caller's own
+    scopes, so other budgets are skipped.
+    Returns (allowed, message). Soft budgets never block."""
+    warning = None
     for budget in budgets:
-        scope_value = scopes.get(budget.scope_type)
-        if scope_value != budget.scope_value:
+        current = spend.get((budget.scope_type, budget.scope_value))
+        if current is None or current < budget.monthly_limit_usd:
             continue
-        current = await get_spend(budget.scope_type, budget.scope_value)
-        if current >= budget.monthly_limit_usd:
-            message = (
-                f"{budget.scope_type} '{budget.scope_value}' is over its monthly "
-                f"budget (${current:,.2f} of ${budget.monthly_limit_usd:,.2f})"
-            )
-            if budget.hard_block:
-                return False, message
-            return True, message  # soft: allow but surface the warning
-    return True, None
+        message = (
+            f"{budget.scope_type} '{budget.scope_value}' is over its monthly "
+            f"budget (${current:,.2f} of ${budget.monthly_limit_usd:,.2f})"
+        )
+        if budget.hard_block:
+            return False, message
+        warning = warning or message  # soft: allow, but keep looking for a hard one
+    return True, warning

@@ -20,6 +20,7 @@ import threading
 from datetime import datetime
 
 import clickhouse_connect
+from clickhouse_connect import common
 
 from nexus.config import get_settings
 
@@ -79,6 +80,9 @@ def get_client():
     global _client
     with _lock:
         if _client is None:
+            # Without this, one shared client rejects overlapping calls
+            # from different threads.
+            common.set_setting("autogenerate_session_id", False)
             _client = clickhouse_connect.get_client(
                 host=settings.clickhouse_host,
                 port=settings.clickhouse_port,
@@ -94,11 +98,14 @@ def init_schema() -> None:
     logger.info("clickhouse schema ready")
 
 
-def insert_event(event: dict) -> None:
-    """Insert one usage event. `event` uses the same field names as the
-    Postgres UsageEvent model. Failures raise — the caller decides whether
-    to swallow (dual-write does; Postgres is the source of truth)."""
-    row = [
+def insert_events(events: list[dict]) -> None:
+    """Insert a batch of usage events, using the same field names as the
+    Postgres UsageEvent model. Failures raise, the caller decides what to do."""
+    get_client().insert("usage_events", [_row(e) for e in events], column_names=COLUMNS)
+
+
+def _row(event: dict) -> list:
+    return [
         event.get("id", ""),
         event.get("ts", datetime.utcnow()),
         event.get("user_id", ""),
@@ -118,7 +125,6 @@ def insert_event(event: dict) -> None:
         event.get("policy_action", "allow"),
         json.dumps(event.get("tags") or {}),
     ]
-    get_client().insert("usage_events", [row], column_names=COLUMNS)
 
 
 def summary(group_by: str, start: datetime | None, end: datetime | None) -> list[dict]:

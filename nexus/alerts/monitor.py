@@ -17,7 +17,7 @@ from nexus.alerts.channels import dispatch
 from nexus.config import get_settings
 from nexus.db.database import SessionLocal
 from nexus.db.models import Budget
-from nexus.spend.counters import get_spend
+from nexus.spend.counters import get_redis, get_spend
 
 logger = logging.getLogger("nexus.monitor")
 settings = get_settings()
@@ -76,9 +76,12 @@ async def run_monitor() -> None:
                 settings.alert_interval_seconds,
                 settings.alert_warn_ratio * 100,
                 settings.alert_critical_ratio * 100)
+    # With several workers, only one should send each round of alerts.
+    lock_seconds = max(1, settings.alert_interval_seconds - 1)
     while True:
         try:
-            await check_once()
+            if await get_redis().set("alerts:lock", "1", nx=True, ex=lock_seconds):
+                await check_once()
         except asyncio.CancelledError:
             raise
         except Exception:

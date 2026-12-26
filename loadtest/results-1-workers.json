@@ -1,0 +1,125 @@
+{
+  "machine": "aarch64",
+  "cpus": 8,
+  "workers": 1,
+  "latency": {
+    "p50": {
+      "direct_ms": 0.29,
+      "nexus_ms": 1.29,
+      "added_ms": 1.0
+    },
+    "p95": {
+      "direct_ms": 1.0,
+      "nexus_ms": 2.93,
+      "added_ms": 1.93
+    },
+    "p99": {
+      "direct_ms": 1.92,
+      "nexus_ms": 5.7,
+      "added_ms": 3.78
+    }
+  },
+  "client_limit": {
+    "clients": 50,
+    "ok": 187249,
+    "errors": {},
+    "rps": 37434.9,
+    "p50_ms": 1.09,
+    "p95_ms": 2.66,
+    "p99_ms": 6.51
+  },
+  "throughput": [
+    {
+      "clients": 1,
+      "ok": 9794,
+      "errors": {},
+      "rps": 979.4,
+      "p50_ms": 0.84,
+      "p95_ms": 1.82,
+      "p99_ms": 2.81
+    },
+    {
+      "clients": 10,
+      "ok": 21344,
+      "errors": {},
+      "rps": 2133.5,
+      "p50_ms": 4.33,
+      "p95_ms": 6.66,
+      "p99_ms": 8.44
+    },
+    {
+      "clients": 50,
+      "ok": 25244,
+      "errors": {},
+      "rps": 2521.4,
+      "p50_ms": 17.7,
+      "p95_ms": 41.25,
+      "p99_ms": 48.19
+    },
+    {
+      "clients": 100,
+      "ok": 24511,
+      "errors": {},
+      "rps": 2445.8,
+      "p50_ms": 35.39,
+      "p95_ms": 68.43,
+      "p99_ms": 75.32
+    },
+    {
+      "clients": 200,
+      "ok": 23669,
+      "errors": {},
+      "rps": 2358.4,
+      "p50_ms": 72.55,
+      "p95_ms": 111.4,
+      "p99_ms": 290.72
+    }
+  ],
+  "slow_model": [
+    {
+      "clients": 100,
+      "ok": 2000,
+      "errors": {},
+      "rps": 194.0,
+      "p50_ms": 506.29,
+      "p95_ms": 552.26,
+      "p99_ms": 573.78,
+      "ideal_rps": 200
+    },
+    {
+      "clients": 200,
+      "ok": 4000,
+      "errors": {},
+      "rps": 387.4,
+      "p50_ms": 506.77,
+      "p95_ms": 553.71,
+      "p99_ms": 607.67,
+      "ideal_rps": 400
+    },
+    {
+      "clients": 500,
+      "ok": 9715,
+      "errors": {},
+      "rps": 926.9,
+      "p50_ms": 507.56,
+      "p95_ms": 612.89,
+      "p99_ms": 837.2,
+      "ideal_rps": 1000
+    },
+    {
+      "clients": 1000,
+      "ok": 16839,
+      "errors": {},
+      "rps": 1598.2,
+      "p50_ms": 580.64,
+      "p95_ms": 838.98,
+      "p99_ms": 1099.68,
+      "ideal_rps": 2000
+    }
+  ],
+  "metering": {
+    "succeeded": 139316,
+    "postgres": 139316,
+    "clickhouse": 139316
+  }
+}

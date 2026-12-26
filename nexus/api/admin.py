@@ -24,6 +24,7 @@ from nexus.config import get_settings
 from nexus.db.database import get_session
 from nexus.db.models import Budget, NexusKey, Policy, UsageEvent
 from nexus.identity.resolver import generate_key
+from nexus.proxy import cache
 from nexus.spend.counters import get_spend
 
 settings = get_settings()
@@ -68,6 +69,7 @@ async def revoke_key(key_id: str, session: AsyncSession = Depends(get_session)):
         raise HTTPException(status_code=404, detail="key not found")
     key.active = False
     await session.commit()
+    await cache.config_changed()
     return {"revoked": key_id}
 
 
@@ -85,7 +87,11 @@ GROUPABLE = {
 
 @router.get("/usage/summary", dependencies=[Depends(require_admin)])
 async def usage_summary(
-    group_by: str = Query("department", enum=sorted(GROUPABLE)),
+    group_by: str = Query(
+        "department",
+        pattern="^(" + "|".join(sorted(GROUPABLE)) + ")$",
+        json_schema_extra={"enum": sorted(GROUPABLE)},
+    ),
     start: datetime | None = None,
     end: datetime | None = None,
     session: AsyncSession = Depends(get_session),
@@ -183,6 +189,7 @@ async def create_policy(body: PolicyCreate, session: AsyncSession = Depends(get_
     policy = Policy(**body.model_dump())
     session.add(policy)
     await session.commit()
+    await cache.config_changed()
     return {"id": policy.id, "name": policy.name}
 
 
@@ -212,6 +219,7 @@ async def create_budget(body: BudgetCreate, session: AsyncSession = Depends(get_
     budget = Budget(**body.model_dump())
     session.add(budget)
     await session.commit()
+    await cache.config_changed()
     return {"id": budget.id}
 
 

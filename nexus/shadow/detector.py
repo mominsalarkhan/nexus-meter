@@ -22,6 +22,7 @@ silently. After that, a previously-unseen origin is flagged. This avoids
 flagging every call when a key is brand new.
 """
 import json
+import time
 from datetime import datetime, timezone
 
 from nexus.spend.counters import get_redis
@@ -30,6 +31,11 @@ BASELINE_MIN = 1          # origins learned before flagging kicks in
 ORIGINS_CAP = 200         # safety cap on tracked origins per key
 FLAGS_MAX = 100           # recent flags retained for the dashboard
 ORIGIN_TTL_SECONDS = 90 * 24 * 3600
+
+# Origins checked recently, so repeat calls skip Redis: (key_id, ip) -> expiry
+_recent: dict[tuple[str, str], float] = {}
+RECENT_SECONDS = 300
+RECENT_MAX = 50_000
 
 
 def client_ip(headers: dict, fallback: str | None) -> str:
@@ -47,6 +53,8 @@ async def observe(key_id: str, ip: str) -> dict | None:
     callers run it under a try/except anyway."""
     if not ip or ip == "unknown":
         return None
+    if _recent.get((key_id, ip), 0) > time.monotonic():
+        return None
     r = get_redis()
     origins_key = f"origins:{key_id}"
 
@@ -59,6 +67,10 @@ async def observe(key_id: str, ip: str) -> dict | None:
         pipe.sadd(origins_key, ip)
         pipe.expire(origins_key, ORIGIN_TTL_SECONDS)
         await pipe.execute()
+
+    if len(_recent) >= RECENT_MAX:
+        _recent.clear()
+    _recent[(key_id, ip)] = time.monotonic() + RECENT_SECONDS
 
     if known or count < BASELINE_MIN:
         return None  # already-known origin, or still establishing baseline

@@ -34,6 +34,14 @@ class Settings:
     # fail_open=True: if Redis/Postgres are down, proxy still forwards traffic
     # (availability over enforcement). Flip to false for strict-governance mode.
 
+    # Database connections per worker. Requests only borrow one for a moment,
+    # so this can stay small. Postgres allows 100 in total by default.
+    db_pool_size: int = int(os.getenv("NEXUS_DB_POOL", "5"))
+    db_max_overflow: int = int(os.getenv("NEXUS_DB_OVERFLOW", "5"))
+
+    # How long keys, policies and budgets stay cached in the proxy.
+    cache_ttl_seconds: float = float(os.getenv("NEXUS_CACHE_TTL", "5"))
+
     # Admin
     admin_api_key: str = os.getenv("NEXUS_ADMIN_KEY", "change-me-in-prod")
 

@@ -8,7 +8,7 @@ Request lifecycle for every AI call:
   4. Check rate + budget  (Redis hot path)
   5. Forward upstream     (swap in the real provider credential)
   6. Meter the response   (tokens, cost, latency from provider usage block)
-  7. Persist + count      (Postgres event log, Redis spend counters)
+  7. Queue the event      (written in batches by proxy/event_writer.py)
 
 Streaming: when the client requests "stream": true, chunks are relayed to
 the caller the moment they arrive from the provider (true pass-through —
@@ -24,44 +24,43 @@ Drop-in usage — point any SDK at NEXUS instead of the provider:
 
 and use the employee's NEXUS key as the API key. Nothing else changes.
 """
-import asyncio
 import json
 import logging
 import os
 import time
 from collections.abc import AsyncIterator
 
-import httpx
-from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
+import aiohttp
+from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from nexus.analytics import clickhouse
 from nexus.config import get_settings
-from nexus.db.database import SessionLocal, get_session
-from nexus.db.models import Budget, UsageEvent
-from nexus.identity.resolver import Identity, resolve_identity
+from nexus.db.database import SessionLocal
+from nexus.db.models import Budget
+from nexus.identity.resolver import Identity, hash_key, resolve_identity
 from nexus.policy.classifier import classify_request
-from nexus.policy.engine import evaluate
+from nexus.policy.engine import decide, load_policies
+from nexus.proxy import cache, upstream
+from nexus.proxy.event_writer import writer
 from nexus.proxy.providers import PROVIDERS, compute_cost, extract_usage
 from nexus.shadow import detector as shadow
-from nexus.spend.counters import check_budgets, check_rate_limit, record_spend
+from nexus.spend.counters import check_budgets, hot_path
 
 logger = logging.getLogger("nexus.proxy")
 settings = get_settings()
 router = APIRouter(prefix="/proxy", tags=["proxy"])
 
-_client = httpx.AsyncClient(timeout=settings.upstream_timeout_seconds)
-
 HOP_BY_HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
-    # httpx transparently decompresses the upstream body, so the original
+    # The HTTP client decompresses the upstream body, so the original
     # content-encoding (gzip/br) no longer describes the bytes we forward.
     # Passing it through makes strict clients (the official SDKs) try to
     # decompress plain JSON and fail. Drop it for buffered responses.
     "content-encoding",
+    # Set below to formats we can always decompress ourselves.
+    "accept-encoding",
 }
 
 
@@ -75,29 +74,29 @@ def _extract_bearer(request: Request, provider_name: str) -> str | None:
     return None
 
 
-async def _log_event(event_kwargs: dict, scopes: list[tuple[str, str]], cost: float) -> None:
-    """Persist the usage event and bump spend counters — always off the
-    caller's hot path (BackgroundTasks for buffered responses, a detached
-    asyncio task for streams). Dual-write: Postgres is the system of
-    record; ClickHouse gets an analytics copy and its failures are
-    swallowed so the audit trail never depends on it."""
-    event = None
-    try:
+# Each loader opens its own short database session and closes it right away.
+# Nothing here may hold a connection while waiting on the AI provider.
+
+async def _get_identity(raw_key: str) -> Identity | None:
+    async def load():
         async with SessionLocal() as session:
-            event = UsageEvent(**event_kwargs)
-            session.add(event)
-            await session.commit()
-        await record_spend(scopes, cost)
-    except Exception:
-        logger.exception("failed to persist usage event")
-    if event is not None:
-        try:
-            await asyncio.to_thread(clickhouse.insert_event, {
-                **event_kwargs, "id": event.id, "ts": event.ts,
-            })
-        except Exception:
-            logger.warning("clickhouse insert failed (postgres copy is safe)",
-                           exc_info=True)
+            return await resolve_identity(session, raw_key)
+    return await cache.identities.get(hash_key(raw_key), load)
+
+
+async def _get_policies() -> list:
+    async def load():
+        async with SessionLocal() as session:
+            return await load_policies(session)
+    return await cache.policies.get("active", load)
+
+
+async def _get_budgets() -> list[Budget]:
+    async def load():
+        async with SessionLocal() as session:
+            result = await session.execute(select(Budget).where(Budget.active.is_(True)))
+            return list(result.scalars())
+    return await cache.budgets.get("active", load)
 
 
 def _scopes(identity: Identity) -> list[tuple[str, str]]:
@@ -165,8 +164,6 @@ async def proxy(
     provider_name: str,
     path: str,
     request: Request,
-    background: BackgroundTasks,
-    session: AsyncSession = Depends(get_session),
 ) -> Response:
     provider = PROVIDERS.get(provider_name)
     if provider is None:
@@ -180,7 +177,7 @@ async def proxy(
     raw_key = _extract_bearer(request, provider_name)
     if not raw_key:
         return JSONResponse({"error": "missing NEXUS key"}, status_code=401)
-    identity = await resolve_identity(session, raw_key)
+    identity = await _get_identity(raw_key)
     if identity is None:
         return JSONResponse({"error": "invalid or revoked NEXUS key"}, status_code=401)
 
@@ -202,9 +199,17 @@ async def proxy(
     except Exception:
         logger.warning("shadow detection failed", exc_info=True)
 
-    # ── 2. Rate limit (Redis hot path) ───────────────────────────────────
+    # ── 2. Rate limit, config version and spend (one Redis round trip) ───
+    spend: dict[tuple[str, str], float] = {}
     try:
-        if not await check_rate_limit(identity.key_id, identity.rate_limit_per_minute):
+        calls, version, spend = await hot_path(identity.key_id, _scopes(identity))
+        if cache.sync(version):
+            # An admin changed something. The key may have just been revoked.
+            identity = await _get_identity(raw_key)
+            if identity is None:
+                return JSONResponse(
+                    {"error": "invalid or revoked NEXUS key"}, status_code=401)
+        if calls > identity.rate_limit_per_minute:
             return JSONResponse({"error": "rate limit exceeded"}, status_code=429)
     except Exception:
         logger.exception("redis unavailable during rate-limit check")
@@ -254,10 +259,10 @@ async def proxy(
     }
 
     # ── 4. Policy evaluation ─────────────────────────────────────────────
-    decision = await evaluate(session, context)
+    decision = decide(await _get_policies(), context)
     warn_header = None
     if decision.action == "block":
-        background.add_task(_log_event, {
+        writer.submit({
             **_event_base(identity, context),
             "status_code": 403,
             "policy_action": "block",
@@ -274,14 +279,9 @@ async def proxy(
     # ── 5. Budget enforcement ────────────────────────────────────────────
     budget_warning = None
     try:
-        result = await session.execute(select(Budget).where(Budget.active.is_(True)))
-        allowed, budget_warning = await check_budgets(
-            list(result.scalars()),
-            {"user": identity.user_id, "team": identity.team,
-             "department": identity.department},
-        )
+        allowed, budget_warning = check_budgets(await _get_budgets(), spend)
         if not allowed:
-            background.add_task(_log_event, {
+            writer.submit({
                 **_event_base(identity, context),
                 "status_code": 402,
                 "policy_action": "block",
@@ -304,19 +304,19 @@ async def proxy(
     upstream_headers[provider.auth_header] = provider.auth_prefix + credential
     if provider.auth_header != "authorization":
         upstream_headers.pop("authorization", None)  # don't leak the NEXUS key
-
-    upstream_request = _client.build_request(
-        request.method,
-        f"{provider.base_url}/{path}",
-        params=dict(request.query_params),
-        content=body_bytes,
-        headers=upstream_headers,
-    )
+    upstream_headers["accept-encoding"] = "gzip, deflate"
 
     started = time.monotonic()
     try:
-        upstream = await _client.send(upstream_request, stream=True)
-    except httpx.RequestError as exc:
+        reply = await upstream.get_session().request(
+            request.method,
+            f"{provider.base_url}/{path}",
+            params=request.query_params.multi_items(),
+            data=body_bytes or None,
+            headers=upstream_headers,
+            allow_redirects=False,
+        )
+    except (aiohttp.ClientError, TimeoutError) as exc:
         return JSONResponse({"error": f"upstream unreachable: {exc}"}, status_code=502)
     ttfb_ms = int((time.monotonic() - started) * 1000)  # time to response headers
 
@@ -326,32 +326,31 @@ async def proxy(
     if budget_warning:
         nexus_headers["x-nexus-budget-warning"] = budget_warning
     response_headers = {
-        k: v for k, v in upstream.headers.items() if k.lower() not in HOP_BY_HOP
+        k: v for k, v in reply.headers.items() if k.lower() not in HOP_BY_HOP
     }
     response_headers.update(nexus_headers)
 
-    is_stream = upstream.headers.get("content-type", "").startswith("text/event-stream")
+    is_stream = reply.headers.get("content-type", "").startswith("text/event-stream")
 
     # ── 7a. Streaming: relay chunks live, meter as they pass ─────────────
     if is_stream:
         collector = _SSEUsageCollector(provider_name)
         event_base = _event_base(identity, context)
         scopes = _scopes(identity)
-        status_code = upstream.status_code
+        status_code = reply.status
 
         async def relay() -> AsyncIterator[bytes]:
             try:
-                async for chunk in upstream.aiter_bytes():
+                async for chunk in reply.content.iter_any():
                     collector.feed(chunk)
                     yield chunk
             finally:
-                await upstream.aclose()
+                reply.release()
                 collector.finish()
                 cost = compute_cost(
                     collector.model, collector.input_tokens, collector.output_tokens
                 )
-                # Detached task: never block the final chunk on DB writes.
-                asyncio.ensure_future(_log_event({
+                writer.submit({
                     **event_base,
                     "model": collector.model if collector.model != "unknown"
                              else event_base["model"],
@@ -365,7 +364,7 @@ async def proxy(
                     "tags": {**request_tags, "stream": True, "ttfb_ms": ttfb_ms,
                              **({"budget_warning": budget_warning}
                                 if budget_warning else {})},
-                }, scopes, cost))
+                }, scopes, cost)
 
         # Note: cost can't go in headers here — headers are sent before the
         # stream ends. Streamed costs live in the audit log / admin API.
@@ -378,9 +377,9 @@ async def proxy(
 
     # ── 7b. Buffered: read fully, meter, respond ─────────────────────────
     try:
-        raw = await upstream.aread()
-    finally:
-        await upstream.aclose()
+        raw = await reply.read()
+    except (aiohttp.ClientError, TimeoutError) as exc:
+        return JSONResponse({"error": f"upstream failed mid-reply: {exc}"}, status_code=502)
     latency_ms = int((time.monotonic() - started) * 1000)
 
     try:
@@ -391,14 +390,14 @@ async def proxy(
         model, input_tokens, output_tokens = context["model"] or "unknown", 0, 0
 
     cost = compute_cost(model, input_tokens, output_tokens)
-    background.add_task(_log_event, {
+    writer.submit({
         **_event_base(identity, context),
         "model": model,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
         "cost_usd": cost,
         "latency_ms": latency_ms,
-        "status_code": upstream.status_code,
+        "status_code": reply.status,
         "policy_action": decision.action,
         "policy_id": decision.policy_id,
         "tags": {**request_tags,
@@ -408,7 +407,7 @@ async def proxy(
     response_headers["x-nexus-cost-usd"] = f"{cost:.6f}"
     return Response(
         content=raw,
-        status_code=upstream.status_code,
+        status_code=reply.status,
         headers=response_headers,
     )
 

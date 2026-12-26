@@ -1,4 +1,4 @@
-# NEXUS Meter — Sprint 1
+# NEXUS Meter
 
 The intelligent proxy layer from the NEXUS product vision: every AI API call in
 the organization routes through this service and comes out the other side
@@ -14,6 +14,36 @@ Employee / App ──> NEXUS Meter ──> OpenAI / Anthropic
                       ├─ Rate limit + budgets  (Redis hot path)
                       └─ Usage event log       (Postgres system of record)
 ```
+
+## Performance
+
+Load tested in Docker on a MacBook Pro (8 CPUs) against a fake provider, so only
+NEXUS is measured. The test client and all databases share the same machine.
+Run it yourself: `sh loadtest/run.sh`
+
+| | First version | Now, 1 worker | Now, 4 workers |
+|---|---|---|---|
+| Peak throughput | 205 req/s | 2,521 req/s | **6,798 req/s** |
+| Throughput at 50 clients | 5 req/s, with errors | 2,521 req/s | 6,087 req/s |
+| Added latency, P50 | 5.3 ms | **1.0 ms** | 1.3 ms |
+| Added latency, P95 | 7.9 ms | 1.9 ms | 3.0 ms |
+| 1,000 slow calls at once (500 ms each) | failed at 100 | 1,598 req/s | 1,848 req/s of 2,000 possible |
+| Successful calls logged to Postgres | 99.2% | 100% | 100% |
+| Successful calls logged to ClickHouse | 54.7% | 100% | 100% of 276,791 |
+
+What was slowing it down, and the fix:
+
+1. **Connection pool deadlock.** Each request held a database connection while
+   waiting on the provider, then needed a second one to log the event. Now
+   connections are only borrowed for a single lookup.
+2. **One write per call.** Events now go to a queue and are saved in batches.
+3. **Repeated lookups.** Keys, policies and budgets are cached. A version number
+   in Redis clears the cache in every worker when an admin changes something.
+4. **Three or more Redis trips per call.** Rate limit, spend and config version
+   are now read in one.
+5. **HTTP client.** httpx slowed down badly with 200 calls in flight. aiohttp
+   does not.
+6. **One CPU core.** Set `NEXUS_WORKERS` to run more processes.
 
 ## Quick start
 
@@ -59,7 +89,7 @@ log shows which individual directed it" — at the infrastructure level.
 | Endpoint | Purpose |
 |---|---|
 | `POST /admin/keys` | Issue a virtual key for an employee |
-| `DELETE /admin/keys/{id}` | Revoke a key instantly |
+| `DELETE /admin/keys/{id}` | Revoke a key, effective on its next call |
 | `GET /admin/usage/summary?group_by=department` | Spend rollups by dept/team/user/model |
 | `GET /admin/usage/events` | Raw audit-trail event log with filters |
 | `POST /admin/policies` | Create allow/warn/block rules |
@@ -83,29 +113,32 @@ Auth: `Authorization: Bearer $NEXUS_ADMIN_KEY`. Interactive docs at `/docs`.
 
 ## Design decisions
 
-- **Fail-open by default** (`NEXUS_FAIL_OPEN=true`): if Redis or Postgres is
-  down, traffic still flows. Governance should never be the outage. Flip to
-  `false` for strict-compliance deployments (Phase 2 regulated verticals).
-- **Metering off the hot path**: usage logging and spend counting run as
-  background tasks; the caller pays zero added latency for governance.
+- **Fail-open by default** (`NEXUS_FAIL_OPEN=true`): if Redis is down, traffic
+  still flows without rate limits and budgets. Set it to `false` for strict
+  compliance. Postgres is required to look up keys that are not cached.
+- **Metering off the hot path**: events go to an in-memory queue and are saved
+  in batches about every 0.2 seconds. A normal shutdown saves everything first;
+  a hard crash can lose the events still in the queue.
 - **Measured cost, not estimated**: token counts come from the provider's own
   `usage` block, including for streamed responses (SSE usage extraction).
 - **Prompts are inspected, never stored**: classification happens in memory;
   only the label lands in the event log. Storing bodies is an explicit
   opt-in decision for Phase 2 compliance mode.
 
+## Dashboards
+
+- `/dashboard`: React engineering view with live spend, events, budget alerts
+  and unusual key activity
+- `/finance`: React finance view with AI cost, return on spend and PDF export
+
 ## Tests
 
 ```bash
-pip install -r requirements.txt
-pytest tests/ -v          # pure-logic tests, no DB/Redis needed
+pytest tests/test_core.py tests/test_hot_path.py -v   # no database needed
+sh loadtest/run.sh                                    # load test + integration tests
 ```
 
-## Sprint 1 → what's next (per the 90-day plan)
+## What's next
 
-- **Sprint 2**: ClickHouse analytics sink, richer NLP classifier, SDK wrapper
-  for header-injection tagging
-- **Sprint 3**: React engineering dashboard, Slack/email budget alerts,
-  first shadow-AI detection module (unapproved-origin flagging)
-- **Sprint 4**: CFO dashboard, ROI mapping to ticket/CRM data, PDF monthly
-  reports, compliance-ready audit export
+- Single sign-on and roles for the admin API
+- Smarter data classification than the current pattern matching
